@@ -175,6 +175,7 @@ public class DaoSqlite implements Dao {
             preparedStatement.executeUpdate();
         } catch (Exception e) {
             e.printStackTrace();
+            throw new RuntimeException("Failed to insert or update record with error: " + e.getMessage());
         }
     }
 
@@ -220,6 +221,7 @@ public class DaoSqlite implements Dao {
             preparedStatement.executeUpdate();
         } catch (Exception e) {
             e.printStackTrace();
+            throw new RuntimeException("Failed to insert or update record with error: " + e.getMessage());
         }
     }
 
@@ -260,7 +262,7 @@ public class DaoSqlite implements Dao {
             return results.toArray(array);
         } catch (Exception e) {
             e.printStackTrace();
-            throw new RuntimeException("Failed to read all records.");
+            throw new RuntimeException("Failed to read all records with error: " + e.getMessage());
         }
     }
 
@@ -277,6 +279,7 @@ public class DaoSqlite implements Dao {
             preparedStatement.executeUpdate();
         } catch (Exception e) {
             e.printStackTrace();
+            throw new RuntimeException("Failed to delete record with error: " + e.getMessage());
         }
     }
 
@@ -295,6 +298,7 @@ public class DaoSqlite implements Dao {
                     values.add(field.get(t));
                 } catch (IllegalAccessException e) {
                     e.printStackTrace();
+                    throw new RuntimeException("Failed to access primary key field with error: " + e.getMessage());
                 }
             }
 
@@ -312,6 +316,7 @@ public class DaoSqlite implements Dao {
             preparedStatement.executeUpdate();
         } catch (Exception e) {
             e.printStackTrace();
+            throw new RuntimeException("Failed to delete record with error: " + e.getMessage());
         }
     }
 
@@ -324,6 +329,7 @@ public class DaoSqlite implements Dao {
             preparedStatement.executeUpdate();
         } catch (Exception e) {
             e.printStackTrace();
+            throw new RuntimeException("Failed to delete records by column with error: " + e.getMessage());
         }
     }
 
@@ -335,6 +341,7 @@ public class DaoSqlite implements Dao {
             preparedStatement.executeUpdate();
         } catch (Exception e) {
             e.printStackTrace();
+            throw new RuntimeException("Failed to delete all records with error: " + e.getMessage());
         }
     }
 
@@ -359,8 +366,9 @@ public class DaoSqlite implements Dao {
             return results.toArray(array);
         } catch (Exception e) {
             e.printStackTrace();
-            return (T[]) Array.newInstance(clazz, 0);
+            ILog.d(TAG, "Failed to query records by column with error: " + e.getMessage());
         }
+        return (T[]) Array.newInstance(clazz, 0);
     }
 
     @Override
@@ -395,8 +403,9 @@ public class DaoSqlite implements Dao {
             return results.toArray(array);
         } catch (Exception e) {
             e.printStackTrace();
-            return (T[]) Array.newInstance(clazz, 0);
+            ILog.e(TAG, "Failed to query records with error: " + e.getMessage());
         }
+        return (T[]) Array.newInstance(clazz, 0);
     }
 
     @Override
@@ -414,6 +423,7 @@ public class DaoSqlite implements Dao {
             return results.toArray(array);
         } catch (Exception e) {
             e.printStackTrace();
+            ILog.e(TAG, "Failed to execute raw query with error: " + e.getMessage());
         }
         return (T[]) Array.newInstance(clazz, 0);
     }
