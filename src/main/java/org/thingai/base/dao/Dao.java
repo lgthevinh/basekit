@@ -12,6 +12,10 @@ public interface Dao {
 
     void initDao(Class[] classes);
     <T> T[] readAll(Class<T> clazz);
+    <T> void insert(T t);
+    <T> void insert(Class<T> clazz, T t);
+    <T> void update(T t);
+    <T> void update(Class<T> clazz, T t);
     <T> void insertOrUpdate(T t);
     <T> void insertOrUpdate(Class<T> clazz, T t);
     <T> void insertBatch(T[] t);
