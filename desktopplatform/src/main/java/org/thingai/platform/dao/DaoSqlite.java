@@ -5,18 +5,24 @@ import com.zaxxer.hikari.HikariDataSource;
 import org.thingai.base.dao.Dao;
 import org.thingai.base.dao.annotations.DaoColumn;
 import org.thingai.base.dao.annotations.DaoTable;
+import org.thingai.base.dao.exceptions.DaoException;
+import org.thingai.base.dao.exceptions.DaoQueryException;
+import org.thingai.base.dao.exceptions.DaoTransactionException;
 import org.thingai.base.log.ILog;
 
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.*;
 
 public class DaoSqlite implements Dao {
     private static final String TAG = "DaoSqlite";
     private final HikariDataSource dataSource;
     private final String dbPath;
+    private final ThreadLocal<Connection> transactionConnection = new ThreadLocal<>();
 
     public DaoSqlite(String dbPath) {
         this.dbPath = dbPath;
@@ -36,7 +42,60 @@ public class DaoSqlite implements Dao {
         }
     }
 
-    protected static Field[] getAllFields(Class clazz) {
+    /**
+     * Get a connection for the current thread. If a transaction is active, returns the transaction connection.
+     * Otherwise, gets a new connection from the pool.
+     */
+    private Connection getConnection() throws SQLException {
+        Connection conn = transactionConnection.get();
+        if (conn != null && !conn.isClosed()) {
+            return conn;
+        }
+        return dataSource.getConnection();
+    }
+
+    /**
+     * Close the connection only if not in a transaction.
+     */
+    private void closeConnection(Connection conn) {
+        if (transactionConnection.get() == null && conn != null) {
+            try {
+                if (!conn.isClosed()) {
+                    conn.close();
+                }
+            } catch (SQLException e) {
+                ILog.e(TAG, "Failed to close connection: ", e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * Helper method to safely close a PreparedStatement.
+     */
+    private void closeStatement(PreparedStatement stmt) {
+        if (stmt != null) {
+            try {
+                stmt.close();
+            } catch (SQLException e) {
+                ILog.e(TAG, "Failed to close statement: ", e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * Helper method to safely close a ResultSet.
+     */
+    private void closeResultSet(ResultSet rs) {
+        if (rs != null) {
+            try {
+                rs.close();
+            } catch (SQLException e) {
+                ILog.e(TAG, "Failed to close result set: ", e.getMessage());
+            }
+        }
+    }
+
+    private static Field[] getAllFields(Class clazz) {
         List<Field> fields = new ArrayList<>();
         while (clazz != null) {
             fields.addAll(Arrays.asList(clazz.getDeclaredFields()));
@@ -47,6 +106,66 @@ public class DaoSqlite implements Dao {
         fields.removeIf(field -> !field.isAnnotationPresent(DaoColumn.class));
 
         return fields.toArray(new Field[0]);
+    }
+
+    private <T> T fromResultSet(Class<T> clazz, ResultSet resultSet) throws Exception {
+        T instance = clazz.getDeclaredConstructor().newInstance();
+        Field[] fields = getAllFields(clazz);
+        for (Field field : fields) {
+            DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
+            if (daoColumn != null) {
+                field.setAccessible(true);
+                if (field.getType() == boolean.class || field.getType() == Boolean.class) {
+                    int intValue = resultSet.getInt(daoColumn.name().isEmpty() ? field.getName() : daoColumn.name());
+                    field.set(instance, intValue != 0);
+                    continue;
+                }
+                field.set(instance, resultSet.getObject(daoColumn.name().isEmpty() ? field.getName() : daoColumn.name()));
+            }
+        }
+        return instance;
+    }
+
+    @Override
+    public void executeTransaction(DaoTransaction transaction) throws DaoException {
+        if (transactionConnection.get() != null) {
+            throw new DaoTransactionException("Nested transactions are not supported");
+        }
+
+        Connection conn = null;
+        try {
+            conn = dataSource.getConnection();
+            conn.setAutoCommit(false);
+            transactionConnection.set(conn);
+
+            ILog.d(TAG, "Transaction started");
+            transaction.execute(this);
+
+            conn.commit();
+            ILog.d(TAG, "Transaction committed successfully");
+        } catch (Exception e) {
+            ILog.e(TAG, "Transaction failed, rolling back: ", e.getMessage());
+            if (conn != null) {
+                try {
+                    conn.rollback();
+                    ILog.d(TAG, "Transaction rolled back successfully");
+                } catch (SQLException rollbackEx) {
+                    ILog.e(TAG, "Failed to rollback transaction: ", rollbackEx.getMessage());
+                    throw new DaoTransactionException("Transaction rollback failed", rollbackEx);
+                }
+            }
+            throw new DaoTransactionException("Transaction execution failed: " + e.getMessage(), e);
+        } finally {
+            transactionConnection.remove();
+            if (conn != null) {
+                try {
+                    conn.setAutoCommit(true);
+                    conn.close();
+                } catch (SQLException e) {
+                    ILog.e(TAG, "Failed to close transaction connection: ", e.getMessage());
+                }
+            }
+        }
     }
 
     @Override
@@ -128,7 +247,7 @@ public class DaoSqlite implements Dao {
     }
 
     @Override
-    public <T> void insertOrUpdate(T t) {
+    public <T> void insertOrUpdate(T t) throws DaoException {
         Class<?> clazz = t.getClass();
         if (t == null) {
             throw new IllegalArgumentException("Cannot insert null object.");
@@ -154,8 +273,11 @@ public class DaoSqlite implements Dao {
 
         query += columns + ") VALUES (" + placeholders + ");";
 
-        try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
+        Connection connection = null;
+        PreparedStatement preparedStatement = null;
+        try {
+            connection = getConnection();
+            preparedStatement = connection.prepareStatement(query);
             int index = 1;
             for (Field field : fields) {
                 DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
@@ -173,14 +295,20 @@ public class DaoSqlite implements Dao {
             ILog.d(TAG, "Executing query: ", preparedStatement.toString());
 
             preparedStatement.executeUpdate();
+        } catch (SQLException e) {
+            ILog.e(TAG, "Failed to insert or update record for object of class ", clazz.getName(), " with error: ", e.getMessage());
+            throw new DaoQueryException("Failed to insert or update record: " + e.getMessage(), e);
         } catch (Exception e) {
             ILog.e(TAG, "Failed to insert or update record for object of class ", clazz.getName(), " with error: ", e.getMessage());
-            throw new RuntimeException("Failed to insert or update record with error: " + e.getMessage());
+            throw new DaoException("Failed to insert or update record: " + e.getMessage(), e);
+        } finally {
+            closeStatement(preparedStatement);
+            closeConnection(connection);
         }
     }
 
     @Override
-    public <T> void insertOrUpdate(Class<T> clazz, T t) {
+    public <T> void insertOrUpdate(Class<T> clazz, T t) throws DaoException {
         if (t == null) {
             throw new IllegalArgumentException("Cannot insert null object.");
         }
@@ -205,8 +333,11 @@ public class DaoSqlite implements Dao {
 
         query += columns + ") VALUES (" + placeholders + ");";
 
-        try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
+        Connection connection = null;
+        PreparedStatement preparedStatement = null;
+        try {
+            connection = getConnection();
+            preparedStatement = connection.prepareStatement(query);
             int index = 1;
             for (Field field : fields) {
                 DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
@@ -219,27 +350,45 @@ public class DaoSqlite implements Dao {
             ILog.d(TAG, "Executing query: ", preparedStatement.toString());
 
             preparedStatement.executeUpdate();
+        } catch (SQLException e) {
+            ILog.e(TAG, "Failed to insert or update record for object of class ", clazz.getName(), " with error: ", e.getMessage());
+            throw new DaoQueryException("Failed to insert or update record: " + e.getMessage(), e);
         } catch (Exception e) {
             ILog.e(TAG, "Failed to insert or update record for object of class ", clazz.getName(), " with error: ", e.getMessage());
-            throw new RuntimeException("Failed to insert or update record with error: " + e.getMessage());
+            throw new DaoException("Failed to insert or update record: " + e.getMessage(), e);
+        } finally {
+            closeStatement(preparedStatement);
+            closeConnection(connection);
         }
     }
 
     @Override
-    public <T> void insertBatch(T[] t) {
-        for (T item : t) {
-            insertOrUpdate(item);
+    public <T> void insertBatch(T[] t) throws DaoException {
+        if (t == null || t.length == 0) {
+            return;
         }
+
+        // Use transaction for batch insert to ensure atomicity
+        executeTransaction(dao -> {
+            for (T item : t) {
+                insertOrUpdate(item);
+            }
+        });
     }
 
     @Override
-    public <T> T[] readAll(Class<T> clazz) {
+    public <T> T[] readAll(Class<T> clazz) throws DaoException {
         String query = "SELECT * FROM " + clazz.getAnnotation(DaoTable.class).name() + ";";
         ILog.d(TAG, "Executing query: " + query);
         List<T> results = new ArrayList<>();
-        try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
-            var resultSet = preparedStatement.executeQuery();
+        
+        Connection connection = null;
+        PreparedStatement preparedStatement = null;
+        ResultSet resultSet = null;
+        try {
+            connection = getConnection();
+            preparedStatement = connection.prepareStatement(query);
+            resultSet = preparedStatement.executeQuery();
             while (resultSet.next()) {
                 T instance = clazz.getDeclaredConstructor().newInstance();
                 Field[] fields = getAllFields(clazz);
@@ -260,14 +409,21 @@ public class DaoSqlite implements Dao {
 
             T[] array = (T[]) Array.newInstance(clazz, results.size());
             return results.toArray(array);
+        } catch (SQLException e) {
+            ILog.e(TAG, "Failed to read all records for class ", clazz.getName(), " with error: ", e.getMessage());
+            throw new DaoQueryException("Failed to read all records: " + e.getMessage(), e);
         } catch (Exception e) {
             ILog.e(TAG, "Failed to read all records for class ", clazz.getName(), " with error: ", e.getMessage());
-            throw new RuntimeException("Failed to read all records with error: " + e.getMessage());
+            throw new DaoException("Failed to read all records: " + e.getMessage(), e);
+        } finally {
+            closeResultSet(resultSet);
+            closeStatement(preparedStatement);
+            closeConnection(connection);
         }
     }
 
     @Override
-    public <T> void insert(T t) {
+    public <T> void insert(T t) throws DaoException {
         if (t == null) {
             throw new IllegalArgumentException("Cannot insert null object.");
         }
@@ -292,8 +448,11 @@ public class DaoSqlite implements Dao {
 
         query += columns + ") VALUES (" + placeholders + ");";
 
-        try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
+        Connection connection = null;
+        PreparedStatement preparedStatement = null;
+        try {
+            connection = getConnection();
+            preparedStatement = connection.prepareStatement(query);
             int index = 1;
             for (Field field : fields) {
                 DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
@@ -306,14 +465,20 @@ public class DaoSqlite implements Dao {
             ILog.d(TAG, "Executing query: ", preparedStatement.toString());
 
             preparedStatement.executeUpdate();
+        } catch (SQLException e) {
+            ILog.e(TAG, "Failed to insert record for object of class ", t.getClass().getName(), " with error: ", e.getMessage());
+            throw new DaoQueryException("Failed to insert record: " + e.getMessage(), e);
         } catch (Exception e) {
             ILog.e(TAG, "Failed to insert record for object of class ", t.getClass().getName(), " with error: ", e.getMessage());
-            throw new RuntimeException("Failed to insert record with error: " + e.getMessage());
+            throw new DaoException("Failed to insert record: " + e.getMessage(), e);
+        } finally {
+            closeStatement(preparedStatement);
+            closeConnection(connection);
         }
     }
 
     @Override
-    public <T> void insert(Class<T> aClass, T t) {
+    public <T> void insert(Class<T> aClass, T t) throws DaoException {
         if (t == null) {
             throw new IllegalArgumentException("Cannot insert null object.");
         }
@@ -338,8 +503,11 @@ public class DaoSqlite implements Dao {
 
         query += columns + ") VALUES (" + placeholders + ");";
 
-        try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
+        Connection connection = null;
+        PreparedStatement preparedStatement = null;
+        try {
+            connection = getConnection();
+            preparedStatement = connection.prepareStatement(query);
             int index = 1;
             for (Field field : fields) {
                 DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
@@ -352,31 +520,43 @@ public class DaoSqlite implements Dao {
             ILog.d(TAG, "Executing query: ", preparedStatement.toString());
 
             preparedStatement.executeUpdate();
+        } catch (SQLException e) {
+            ILog.e(TAG, "Failed to insert record for object of class ", aClass.getName(), " with error: ", e.getMessage());
+            throw new DaoQueryException("Failed to insert record: " + e.getMessage(), e);
         } catch (Exception e) {
             ILog.e(TAG, "Failed to insert record for object of class ", aClass.getName(), " with error: ", e.getMessage());
-            throw new RuntimeException("Failed to insert record with error: " + e.getMessage());
+            throw new DaoException("Failed to insert record: " + e.getMessage(), e);
+        } finally {
+            closeStatement(preparedStatement);
+            closeConnection(connection);
         }
     }
 
     @Override
-    public <T, K> void delete(Class<T> clazz, K id) {
+    public <T, K> void delete(Class<T> clazz, K id) throws DaoException {
         if (id == null) {
             throw new IllegalArgumentException("Cannot delete with null id.");
         }
 
         String query = "DELETE FROM " + clazz.getAnnotation(DaoTable.class).name() + " WHERE id = ?;";
-        try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
+        Connection connection = null;
+        PreparedStatement preparedStatement = null;
+        try {
+            connection = getConnection();
+            preparedStatement = connection.prepareStatement(query);
             preparedStatement.setObject(1, id);
             preparedStatement.executeUpdate();
-        } catch (Exception e) {
+        } catch (SQLException e) {
             ILog.e(TAG, "Failed to delete record with id ", id.toString(), " for class ", clazz.getName(), " with error: ", e.getMessage());
-            throw new RuntimeException("Failed to delete record with error: " + e.getMessage());
+            throw new DaoQueryException("Failed to delete record: " + e.getMessage(), e);
+        } finally {
+            closeStatement(preparedStatement);
+            closeConnection(connection);
         }
     }
 
     @Override
-    public <T> void delete(T t) {
+    public <T> void delete(T t) throws DaoException {
         String query = "DELETE FROM " + t.getClass().getAnnotation(DaoTable.class).name();
         String whereClause = " WHERE ";
         Field[] fields = getAllFields(t.getClass());
@@ -390,7 +570,7 @@ public class DaoSqlite implements Dao {
                     values.add(field.get(t));
                 } catch (IllegalAccessException e) {
                     ILog.e(TAG, "Failed to access primary key field ", field.getName(), " of class ", t.getClass().getName(), " with error: ", e.getMessage());
-                    throw new RuntimeException("Failed to access primary key field with error: " + e.getMessage());
+                    throw new DaoException("Failed to access primary key field: " + e.getMessage(), e);
                 }
             }
 
@@ -400,55 +580,79 @@ public class DaoSqlite implements Dao {
             whereClause = whereClause.substring(0, whereClause.length() - 5);
         }
         query += whereClause + ";";
-        try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
+        
+        Connection connection = null;
+        PreparedStatement preparedStatement = null;
+        try {
+            connection = getConnection();
+            preparedStatement = connection.prepareStatement(query);
             for (int i = 0; i < values.size(); i++) {
                 preparedStatement.setObject(i + 1, values.get(i));
             }
             preparedStatement.executeUpdate();
-        } catch (Exception e) {
+        } catch (SQLException e) {
             ILog.e(TAG, "Failed to delete record for object of class ", t.getClass().getName(), " with error: ", e.getMessage());
-            throw new RuntimeException("Failed to delete record with error: " + e.getMessage());
+            throw new DaoQueryException("Failed to delete record: " + e.getMessage(), e);
+        } finally {
+            closeStatement(preparedStatement);
+            closeConnection(connection);
         }
     }
 
     @Override
-    public <T> void deleteByColumn(Class<T> clazz, String column, String value) {
+    public <T> void deleteByColumn(Class<T> clazz, String column, String value) throws DaoException {
         String query = "DELETE FROM " + clazz.getAnnotation(DaoTable.class).name() + " WHERE " + column + " = ?;";
-        try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
+        Connection connection = null;
+        PreparedStatement preparedStatement = null;
+        try {
+            connection = getConnection();
+            preparedStatement = connection.prepareStatement(query);
             preparedStatement.setObject(1, value);
             preparedStatement.executeUpdate();
-        } catch (Exception e) {
+        } catch (SQLException e) {
             ILog.e(TAG, "Failed to delete records by column ", column, " with value ", value, " for class ", clazz.getName(), " with error: ", e.getMessage());
-            throw new RuntimeException("Failed to delete records by column with error: " + e.getMessage());
+            throw new DaoQueryException("Failed to delete records by column: " + e.getMessage(), e);
+        } finally {
+            closeStatement(preparedStatement);
+            closeConnection(connection);
         }
     }
 
     @Override
-    public <T> void deleteAll(Class<T> clazz) {
+    public <T> void deleteAll(Class<T> clazz) throws DaoException {
         String query = "DELETE FROM " + clazz.getAnnotation(DaoTable.class).name() + ";";
-        try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
+        Connection connection = null;
+        PreparedStatement preparedStatement = null;
+        try {
+            connection = getConnection();
+            preparedStatement = connection.prepareStatement(query);
             preparedStatement.executeUpdate();
-        } catch (Exception e) {
+        } catch (SQLException e) {
             ILog.e(TAG, "Failed to delete all records for class ", clazz.getName(), " with error: ", e.getMessage());
-            throw new RuntimeException("Failed to delete all records with error: " + e.getMessage());
+            throw new DaoQueryException("Failed to delete all records: " + e.getMessage(), e);
+        } finally {
+            closeStatement(preparedStatement);
+            closeConnection(connection);
         }
     }
 
     @Override
-    public <T> T[] query(Class<T> clazz, String column, String value) {
+    public <T> T[] query(Class<T> clazz, String column, String value) throws DaoException {
         if (column == null || value == null) {
             throw new IllegalArgumentException("Cannot read with null column or value.");
         }
 
         String query = "SELECT * FROM " + clazz.getAnnotation(DaoTable.class).name() + " WHERE " + column + " = ?;";
         List<T> results = new ArrayList<>();
-        try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
+        
+        Connection connection = null;
+        PreparedStatement preparedStatement = null;
+        ResultSet resultSet = null;
+        try {
+            connection = getConnection();
+            preparedStatement = connection.prepareStatement(query);
             preparedStatement.setObject(1, value);
-            var resultSet = preparedStatement.executeQuery();
+            resultSet = preparedStatement.executeQuery();
             while (resultSet.next()) {
                 T instance = fromResultSet(clazz, resultSet);
                 results.add(instance);
@@ -456,14 +660,21 @@ public class DaoSqlite implements Dao {
 
             T[] array = (T[]) Array.newInstance(clazz, results.size());
             return results.toArray(array);
+        } catch (SQLException e) {
+            ILog.e(TAG, "Failed to query records by column with error: " + e.getMessage());
+            throw new DaoQueryException("Failed to query records by column: " + e.getMessage(), e);
         } catch (Exception e) {
             ILog.e(TAG, "Failed to query records by column with error: " + e.getMessage());
+            throw new DaoException("Failed to query records by column: " + e.getMessage(), e);
+        } finally {
+            closeResultSet(resultSet);
+            closeStatement(preparedStatement);
+            closeConnection(connection);
         }
-        return (T[]) Array.newInstance(clazz, 0);
     }
 
     @Override
-    public <T> T[] query(Class<T> clazz, String[] column, String[] value) {
+    public <T> T[] query(Class<T> clazz, String[] column, String[] value) throws DaoException {
         if (column == null || value == null) {
             throw new IllegalArgumentException("Cannot read with null column or value.");
         }
@@ -479,12 +690,16 @@ public class DaoSqlite implements Dao {
         query += whereClause + ";";
 
         List<T> results = new ArrayList<>();
-        try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
+        Connection connection = null;
+        PreparedStatement preparedStatement = null;
+        ResultSet resultSet = null;
+        try {
+            connection = getConnection();
+            preparedStatement = connection.prepareStatement(query);
             for (int i = 0; i < value.length; i++) {
                 preparedStatement.setObject(i + 1, value[i]);
             }
-            var resultSet = preparedStatement.executeQuery();
+            resultSet = preparedStatement.executeQuery();
             while (resultSet.next()) {
                 T instance = fromResultSet(clazz, resultSet);
                 results.add(instance);
@@ -492,17 +707,28 @@ public class DaoSqlite implements Dao {
 
             T[] array = (T[]) Array.newInstance(clazz, results.size());
             return results.toArray(array);
+        } catch (SQLException e) {
+            ILog.e(TAG, "Failed to query records with error: " + e.getMessage());
+            throw new DaoQueryException("Failed to query records: " + e.getMessage(), e);
         } catch (Exception e) {
             ILog.e(TAG, "Failed to query records with error: " + e.getMessage());
+            throw new DaoException("Failed to query records: " + e.getMessage(), e);
+        } finally {
+            closeResultSet(resultSet);
+            closeStatement(preparedStatement);
+            closeConnection(connection);
         }
-        return (T[]) Array.newInstance(clazz, 0);
     }
 
     @Override
-    public <T> T[] query(Class<T> clazz, String query) {
-        try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
-            var resultSet = preparedStatement.executeQuery();
+    public <T> T[] query(Class<T> clazz, String query) throws DaoException {
+        Connection connection = null;
+        PreparedStatement preparedStatement = null;
+        ResultSet resultSet = null;
+        try {
+            connection = getConnection();
+            preparedStatement = connection.prepareStatement(query);
+            resultSet = preparedStatement.executeQuery();
 
             List<T> results = new ArrayList<>();
             while (resultSet.next()) {
@@ -511,17 +737,28 @@ public class DaoSqlite implements Dao {
             }
             T[] array = (T[]) Array.newInstance(clazz, results.size());
             return results.toArray(array);
+        } catch (SQLException e) {
+            ILog.e(TAG, "Failed to execute raw query with error: " + e.getMessage());
+            throw new DaoQueryException("Failed to execute raw query: " + e.getMessage(), e);
         } catch (Exception e) {
             ILog.e(TAG, "Failed to execute raw query with error: " + e.getMessage());
+            throw new DaoException("Failed to execute raw query: " + e.getMessage(), e);
+        } finally {
+            closeResultSet(resultSet);
+            closeStatement(preparedStatement);
+            closeConnection(connection);
         }
-        return (T[]) Array.newInstance(clazz, 0);
     }
 
     @Override
-    public Map[] queryRaw(String query) {
-        try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
-            var resultSet = preparedStatement.executeQuery();
+    public Map[] queryRaw(String query) throws DaoException {
+        Connection connection = null;
+        PreparedStatement preparedStatement = null;
+        ResultSet resultSet = null;
+        try {
+            connection = getConnection();
+            preparedStatement = connection.prepareStatement(query);
+            resultSet = preparedStatement.executeQuery();
 
             List<Map<String, Object>> results = new ArrayList<>();
             var metaData = resultSet.getMetaData();
@@ -536,28 +773,14 @@ public class DaoSqlite implements Dao {
                 results.add(row);
             }
             return results.toArray(new Map[0]);
-        } catch (Exception e) {
+        } catch (SQLException e) {
             ILog.e(TAG, "Failed to execute raw query with error: " + e.getMessage());
+            throw new DaoQueryException("Failed to execute raw query: " + e.getMessage(), e);
+        } finally {
+            closeResultSet(resultSet);
+            closeStatement(preparedStatement);
+            closeConnection(connection);
         }
-        return new Map[0];
-    }
-
-    private <T> T fromResultSet(Class<T> clazz, ResultSet resultSet) throws Exception {
-        T instance = clazz.getDeclaredConstructor().newInstance();
-        Field[] fields = getAllFields(clazz);
-        for (Field field : fields) {
-            DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
-            if (daoColumn != null) {
-                field.setAccessible(true);
-                if (field.getType() == boolean.class || field.getType() == Boolean.class) {
-                    int intValue = resultSet.getInt(daoColumn.name().isEmpty() ? field.getName() : daoColumn.name());
-                    field.set(instance, intValue != 0);
-                    continue;
-                }
-                field.set(instance, resultSet.getObject(daoColumn.name().isEmpty() ? field.getName() : daoColumn.name()));
-            }
-        }
-        return instance;
     }
 }
 
