@@ -11,6 +11,9 @@
           </set>
         </option>
       </GradleProjectSettings>
+      <GradleProjectSettings>
+        <option name="externalProjectPath" value="$PROJECT_DIR$/desktopplatform" />
+      </GradleProjectSettings>
     </option>
   </component>
 </project>
