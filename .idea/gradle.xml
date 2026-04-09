@@ -13,6 +13,11 @@
       </GradleProjectSettings>
       <GradleProjectSettings>
         <option name="externalProjectPath" value="$PROJECT_DIR$/desktopplatform" />
+        <option name="modules">
+          <set>
+            <option value="$PROJECT_DIR$/desktopplatform" />
+          </set>
+        </option>
       </GradleProjectSettings>
     </option>
   </component>
