@@ -47,6 +47,12 @@ public abstract class Service {
             System.err.println("Error creating application directories or files: " + e.getMessage());
         }
 
+        // Ensure shutdown() is called on SIGTERM, Ctrl+C, or System.exit()
+        Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            System.out.println("[Service] Shutdown hook triggered for: " + name);
+            shutdown();
+        }, "shutdown-hook-" + name));
+
         onServiceInit();
     }
 

@@ -3,7 +3,12 @@ package org.thingai.base.dao;
 import java.util.Map;
 
 public interface Dao {
+    /** Initialize tables with no migrations (assumes version 1 for all entities). */
     void initDao(Class[] classes);
+
+    /** Initialize tables with explicit migrations for versioned entities. */
+    void initDao(Class[] classes, Migration... migrations);
+
     <T> T[] readAll(Class<T> clazz);
     <T> boolean insertOrUpdate(T t);
     <T> boolean insertOrUpdate(Class<T> clazz, T t);

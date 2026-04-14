@@ -3,8 +3,11 @@ package org.thingai.platform.dao;
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import org.thingai.base.dao.Dao;
+import org.thingai.base.dao.Migration;
+import org.thingai.base.dao.MigrationContext;
 import org.thingai.base.dao.annotations.DaoColumn;
 import org.thingai.base.dao.annotations.DaoTable;
+import org.thingai.base.dao.exceptions.DaoMigrationException;
 import org.thingai.base.log.ILog;
 
 import java.lang.reflect.Array;
@@ -15,9 +18,10 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class DaoSqlite implements Dao {
-    private static final String TAG = "DaoSqlite";
-    private static final ConcurrentHashMap<Class<?>, String>   TABLE_NAME_CACHE = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<Class<?>, Field[]>  FIELDS_CACHE     = new ConcurrentHashMap<>();
+    private static final String TAG                   = "DaoSqlite";
+    private static final String SCHEMA_VERSION_TABLE  = "_schema_versions";
+    private static final ConcurrentHashMap<Class<?>, String>  TABLE_NAME_CACHE = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<Class<?>, Field[]> FIELDS_CACHE     = new ConcurrentHashMap<>();
     private final HikariDataSource dataSource;
     private final String dbPath;
 
@@ -31,6 +35,16 @@ public class DaoSqlite implements Dao {
         config.setIdleTimeout(600000);
         config.setMaxLifetime(1800000);
         this.dataSource = new HikariDataSource(config);
+        enableWalMode();
+    }
+
+    private void enableWalMode() {
+        try (Connection connection = dataSource.getConnection()) {
+            connection.createStatement().executeUpdate("PRAGMA journal_mode=WAL;");
+            ILog.d(TAG, "WAL mode enabled for database at: ", dbPath);
+        } catch (Exception e) {
+            ILog.w(TAG, "Failed to enable WAL mode: ", e.getMessage());
+        }
     }
 
     public void close() {
@@ -64,75 +78,195 @@ public class DaoSqlite implements Dao {
 
     @Override
     public void initDao(Class[] classes) {
+        initDao(classes, new Migration[0]);
+    }
+
+    @Override
+    public void initDao(Class[] classes, Migration... migrations) {
         ILog.d(TAG, "Initializing SQLite DAO with database at: ", dbPath);
-        for (Class clazz : classes) {
-            String tableName = getTableName(clazz);
-
-            String query = "CREATE TABLE IF NOT EXISTS " + tableName + " (";
-
-            Field[] fields = getAllFields(clazz);
-            for (Field field : fields) {
-                DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
-                if (daoColumn != null) {
-                    if (daoColumn.name().isEmpty()) {
-                        query += field.getName() + " ";
-                    } else {
-                        query += daoColumn.name() + " ";
-                    }
-
-                    // column type
-                    if (field.getType() == String.class) {
-                        query += "TEXT";
-                    } else if (field.getType() == int.class || field.getType() == Integer.class) {
-                        query += "INTEGER";
-                    } else if (field.getType() == boolean.class || field.getType() == Boolean.class) {
-                        query += "INTEGER";
-                    } else if (field.getType() == double.class || field.getType() == Double.class) {
-                        query += "REAL";
-                    } else {
-                        query += "BLOB";
-                    }
-
-                    // constrains
-                    if (daoColumn.primaryKey()) {
-                        query += " PRIMARY KEY";
-                    }
-                    if (!daoColumn.nullable()) {
-                        query += " NOT NULL";
-                    }
-                    if (daoColumn.unique()) {
-                        query += " UNIQUE";
-                    }
-                    if (daoColumn.autoIncrement()) {
-                        query += " AUTOINCREMENT";
-                    }
-                    if (!daoColumn.defaultValue().isEmpty()) {
-                        query += " DEFAULT " + daoColumn.defaultValue() + " ";
-                    }
-                }
-                query += ", ";
+        try (Connection connection = dataSource.getConnection()) {
+            ensureSchemaVersionTable(connection);
+            for (Class clazz : classes) {
+                createTableIfNotExists(connection, clazz);
+                runMigrations(connection, clazz, migrations);
             }
+        } catch (DaoMigrationException e) {
+            throw new RuntimeException(e.getMessage(), e);
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
 
-            // Remove trailing comma and space
-            if (query.endsWith(", ")) {
-                query = query.substring(0, query.length() - 2);
-            }
-            query += ");";
-            ILog.d(TAG, "Executing query: ", query);
+    // -------------------------------------------------------------------------
+    // Private — table creation
+    // -------------------------------------------------------------------------
 
-            // execute query
-            try (Connection connection = dataSource.getConnection()) {
-                if (connection != null && !connection.isClosed()) {
-                    var statement = connection.createStatement();
-                    statement.executeUpdate(query);
+    private void createTableIfNotExists(Connection connection, Class clazz) throws Exception {
+        String tableName = getTableName(clazz);
+        StringBuilder query = new StringBuilder("CREATE TABLE IF NOT EXISTS ").append(tableName).append(" (");
+
+        Field[] fields = getAllFields(clazz);
+        for (Field field : fields) {
+            DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
+            if (daoColumn != null) {
+                query.append(daoColumn.name().isEmpty() ? field.getName() : daoColumn.name()).append(" ");
+
+                if (field.getType() == String.class) {
+                    query.append("TEXT");
+                } else if (field.getType() == int.class || field.getType() == Integer.class) {
+                    query.append("INTEGER");
+                } else if (field.getType() == boolean.class || field.getType() == Boolean.class) {
+                    query.append("INTEGER");
+                } else if (field.getType() == double.class || field.getType() == Double.class) {
+                    query.append("REAL");
                 } else {
-                    throw new IllegalStateException("Database connection is not established.");
+                    query.append("BLOB");
                 }
-            } catch (Exception e) {
-                e.printStackTrace();
+
+                if (daoColumn.primaryKey())           query.append(" PRIMARY KEY");
+                if (!daoColumn.nullable())             query.append(" NOT NULL");
+                if (daoColumn.unique())                query.append(" UNIQUE");
+                if (daoColumn.autoIncrement())         query.append(" AUTOINCREMENT");
+                if (!daoColumn.defaultValue().isEmpty()) query.append(" DEFAULT ").append(daoColumn.defaultValue());
             }
+            query.append(", ");
         }
 
+        if (query.toString().endsWith(", ")) {
+            query.setLength(query.length() - 2);
+        }
+        query.append(");");
+
+        ILog.d(TAG, "Executing query: ", query.toString());
+        connection.createStatement().executeUpdate(query.toString());
+    }
+
+    // -------------------------------------------------------------------------
+    // Private — schema version tracking
+    // -------------------------------------------------------------------------
+
+    private void ensureSchemaVersionTable(Connection connection) throws Exception {
+        String sql = "CREATE TABLE IF NOT EXISTS " + SCHEMA_VERSION_TABLE + " ("
+                + "table_name TEXT PRIMARY KEY NOT NULL, "
+                + "version    INTEGER NOT NULL DEFAULT 1"
+                + ");";
+        connection.createStatement().executeUpdate(sql);
+    }
+
+    private int getStoredVersion(Connection connection, String tableName) throws Exception {
+        String sql = "SELECT version FROM " + SCHEMA_VERSION_TABLE + " WHERE table_name = ?;";
+        try (var ps = connection.prepareStatement(sql)) {
+            ps.setString(1, tableName);
+            try (var rs = ps.executeQuery()) {
+                return rs.next() ? rs.getInt("version") : 0;
+            }
+        }
+    }
+
+    private void setStoredVersion(Connection connection, String tableName, int version) throws Exception {
+        String sql = "INSERT OR REPLACE INTO " + SCHEMA_VERSION_TABLE
+                + " (table_name, version) VALUES (?, ?);";
+        try (var ps = connection.prepareStatement(sql)) {
+            ps.setString(1, tableName);
+            ps.setInt(2, version);
+            ps.executeUpdate();
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Private — migration runner
+    // -------------------------------------------------------------------------
+
+    private void runMigrations(Connection connection, Class clazz, Migration[] migrations)
+            throws DaoMigrationException {
+        DaoTable daoTable = (DaoTable) clazz.getAnnotation(DaoTable.class);
+        int targetVersion = daoTable.version();
+        String tableName  = daoTable.name();
+
+        int currentVersion;
+        try {
+            currentVersion = getStoredVersion(connection, tableName);
+        } catch (Exception e) {
+            throw new DaoMigrationException("Failed to read schema version for table: " + tableName, e);
+        }
+
+        // New table — just record the current version, nothing to migrate
+        if (currentVersion == 0) {
+            ILog.d(TAG, "New table '" + tableName + "', recording version " + targetVersion);
+            try {
+                setStoredVersion(connection, tableName, targetVersion);
+            } catch (Exception e) {
+                throw new DaoMigrationException("Failed to record initial version for table: " + tableName, e);
+            }
+            return;
+        }
+
+        if (currentVersion == targetVersion) {
+            ILog.d(TAG, "Table '" + tableName + "' is up-to-date at version " + currentVersion);
+            return;
+        }
+
+        if (currentVersion > targetVersion) {
+            throw new DaoMigrationException(
+                "Downgrade not supported for table '" + tableName + "': "
+                + "stored version " + currentVersion + " > target version " + targetVersion
+            );
+        }
+
+        // Collect and sort applicable migrations
+        List<Migration> chain = new ArrayList<>();
+        for (Migration m : migrations) {
+            if (m.fromVersion >= currentVersion && m.toVersion <= targetVersion) {
+                chain.add(m);
+            }
+        }
+        chain.sort(Comparator.comparingInt(m -> m.fromVersion));
+
+        // Validate contiguous chain: currentVersion → ... → targetVersion
+        int expected = currentVersion;
+        for (Migration m : chain) {
+            if (m.fromVersion != expected) {
+                throw new DaoMigrationException(
+                    "Missing migration for table '" + tableName + "': "
+                    + "expected fromVersion=" + expected + " but found fromVersion=" + m.fromVersion
+                );
+            }
+            expected = m.toVersion;
+        }
+        if (expected != targetVersion) {
+            throw new DaoMigrationException(
+                "Incomplete migration chain for table '" + tableName + "': "
+                + "chain ends at version " + expected + " but target is " + targetVersion
+            );
+        }
+
+        // Execute each step in a single transaction
+        ILog.i(TAG, "Migrating table '" + tableName + "' from version " + currentVersion + " to " + targetVersion);
+        try {
+            connection.setAutoCommit(false);
+            MigrationContext ctx = sql -> {
+                try {
+                    ILog.d(TAG, "Migration SQL: ", sql);
+                    connection.createStatement().executeUpdate(sql);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            };
+            for (Migration m : chain) {
+                ILog.d(TAG, "Applying migration " + m.fromVersion + " -> " + m.toVersion + " on '" + tableName + "'");
+                m.migrate(ctx);
+            }
+            setStoredVersion(connection, tableName, targetVersion);
+            connection.commit();
+            ILog.i(TAG, "Table '" + tableName + "' migrated successfully to version " + targetVersion);
+        } catch (Exception e) {
+            try { connection.rollback(); } catch (Exception rb) { rb.printStackTrace(); }
+            throw new DaoMigrationException(
+                "Migration failed for table '" + tableName + "', transaction rolled back.", e
+            );
+        } finally {
+            try { connection.setAutoCommit(true); } catch (Exception ex) { ex.printStackTrace(); }
+        }
     }
 
     @Override
