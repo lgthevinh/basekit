@@ -1,9 +1,9 @@
 package org.thingai.base.dao.exceptions;
 
 /**
- * Base exception for all DAO-related errors.
+ * Base unchecked exception for all DAO-related errors.
  */
-public class DaoException extends Exception {
+public class DaoException extends RuntimeException {
     public DaoException(String message) {
         super(message);
     }

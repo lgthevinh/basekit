@@ -7,7 +7,10 @@ import org.thingai.base.dao.Migration;
 import org.thingai.base.dao.MigrationContext;
 import org.thingai.base.dao.annotations.DaoColumn;
 import org.thingai.base.dao.annotations.DaoTable;
+import org.thingai.base.dao.exceptions.DaoException;
 import org.thingai.base.dao.exceptions.DaoMigrationException;
+import org.thingai.base.dao.exceptions.DaoQueryException;
+import org.thingai.base.dao.exceptions.DaoTransactionException;
 import org.thingai.base.log.ILog;
 
 import java.lang.reflect.Array;
@@ -18,8 +21,8 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class DaoSqlite implements Dao {
-    private static final String TAG                   = "DaoSqlite";
-    private static final String SCHEMA_VERSION_TABLE  = "_schema_versions";
+    private static final String TAG                  = "DaoSqlite";
+    private static final String DAO_VERSION_TABLE = "_dao_versions";
     private static final ConcurrentHashMap<Class<?>, String>  TABLE_NAME_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, Field[]> FIELDS_CACHE     = new ConcurrentHashMap<>();
     private final HikariDataSource dataSource;
@@ -41,9 +44,9 @@ public class DaoSqlite implements Dao {
     private void enableWalMode() {
         try (Connection connection = dataSource.getConnection()) {
             connection.createStatement().executeUpdate("PRAGMA journal_mode=WAL;");
-            ILog.d(TAG, "WAL mode enabled for database at: ", dbPath);
+            ILog.d(TAG, "WAL: ", dbPath);
         } catch (Exception e) {
-            ILog.w(TAG, "Failed to enable WAL mode: ", e.getMessage());
+            ILog.w(TAG, "WAL failed: ", e.getMessage());
         }
     }
 
@@ -83,17 +86,17 @@ public class DaoSqlite implements Dao {
 
     @Override
     public void initDao(Class[] classes, Migration... migrations) {
-        ILog.d(TAG, "Initializing SQLite DAO with database at: ", dbPath);
+        ILog.d(TAG, "Initializing DAO: ", dbPath);
         try (Connection connection = dataSource.getConnection()) {
             ensureSchemaVersionTable(connection);
             for (Class clazz : classes) {
                 createTableIfNotExists(connection, clazz);
                 runMigrations(connection, clazz, migrations);
             }
-        } catch (DaoMigrationException e) {
-            throw new RuntimeException(e.getMessage(), e);
+        } catch (DaoException e) {
+            throw e;
         } catch (Exception e) {
-            e.printStackTrace();
+            throw new DaoException("Failed to initialize DAO at: " + dbPath, e);
         }
     }
 
@@ -101,75 +104,93 @@ public class DaoSqlite implements Dao {
     // Private — table creation
     // -------------------------------------------------------------------------
 
-    private void createTableIfNotExists(Connection connection, Class clazz) throws Exception {
-        String tableName = getTableName(clazz);
-        StringBuilder query = new StringBuilder("CREATE TABLE IF NOT EXISTS ").append(tableName).append(" (");
+    private void createTableIfNotExists(Connection connection, Class clazz) throws DaoException {
+        try {
+            String tableName = getTableName(clazz);
+            StringBuilder query = new StringBuilder("CREATE TABLE IF NOT EXISTS ").append(tableName).append(" (");
 
-        Field[] fields = getAllFields(clazz);
-        for (Field field : fields) {
-            DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
-            if (daoColumn != null) {
-                query.append(daoColumn.name().isEmpty() ? field.getName() : daoColumn.name()).append(" ");
+            Field[] fields = getAllFields(clazz);
+            for (Field field : fields) {
+                DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
+                if (daoColumn != null) {
+                    query.append(daoColumn.name().isEmpty() ? field.getName() : daoColumn.name()).append(" ");
 
-                if (field.getType() == String.class) {
-                    query.append("TEXT");
-                } else if (field.getType() == int.class || field.getType() == Integer.class) {
-                    query.append("INTEGER");
-                } else if (field.getType() == boolean.class || field.getType() == Boolean.class) {
-                    query.append("INTEGER");
-                } else if (field.getType() == double.class || field.getType() == Double.class) {
-                    query.append("REAL");
-                } else {
-                    query.append("BLOB");
+                    if (field.getType() == String.class) {
+                        query.append("TEXT");
+                    } else if (field.getType() == int.class || field.getType() == Integer.class) {
+                        query.append("INTEGER");
+                    } else if (field.getType() == boolean.class || field.getType() == Boolean.class) {
+                        query.append("INTEGER");
+                    } else if (field.getType() == double.class || field.getType() == Double.class) {
+                        query.append("REAL");
+                    } else {
+                        query.append("BLOB");
+                    }
+
+                    if (daoColumn.primaryKey())              query.append(" PRIMARY KEY");
+                    if (!daoColumn.nullable())               query.append(" NOT NULL");
+                    if (daoColumn.unique())                  query.append(" UNIQUE");
+                    if (daoColumn.autoIncrement())           query.append(" AUTOINCREMENT");
+                    if (!daoColumn.defaultValue().isEmpty()) query.append(" DEFAULT ").append(daoColumn.defaultValue());
                 }
-
-                if (daoColumn.primaryKey())           query.append(" PRIMARY KEY");
-                if (!daoColumn.nullable())             query.append(" NOT NULL");
-                if (daoColumn.unique())                query.append(" UNIQUE");
-                if (daoColumn.autoIncrement())         query.append(" AUTOINCREMENT");
-                if (!daoColumn.defaultValue().isEmpty()) query.append(" DEFAULT ").append(daoColumn.defaultValue());
+                query.append(", ");
             }
-            query.append(", ");
-        }
 
-        if (query.toString().endsWith(", ")) {
-            query.setLength(query.length() - 2);
-        }
-        query.append(");");
+            if (query.toString().endsWith(", ")) {
+                query.setLength(query.length() - 2);
+            }
+            query.append(");");
 
-        ILog.d(TAG, "Executing query: ", query.toString());
-        connection.createStatement().executeUpdate(query.toString());
+            ILog.d(TAG, "createTable: ", query.toString());
+            connection.createStatement().executeUpdate(query.toString());
+        } catch (DaoException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new DaoException("Failed to create table for: " + clazz.getSimpleName(), e);
+        }
     }
 
     // -------------------------------------------------------------------------
     // Private — schema version tracking
     // -------------------------------------------------------------------------
 
-    private void ensureSchemaVersionTable(Connection connection) throws Exception {
-        String sql = "CREATE TABLE IF NOT EXISTS " + SCHEMA_VERSION_TABLE + " ("
-                + "table_name TEXT PRIMARY KEY NOT NULL, "
-                + "version    INTEGER NOT NULL DEFAULT 1"
-                + ");";
-        connection.createStatement().executeUpdate(sql);
-    }
-
-    private int getStoredVersion(Connection connection, String tableName) throws Exception {
-        String sql = "SELECT version FROM " + SCHEMA_VERSION_TABLE + " WHERE table_name = ?;";
-        try (var ps = connection.prepareStatement(sql)) {
-            ps.setString(1, tableName);
-            try (var rs = ps.executeQuery()) {
-                return rs.next() ? rs.getInt("version") : 0;
-            }
+    private void ensureSchemaVersionTable(Connection connection) throws DaoException {
+        try {
+            String sql = "CREATE TABLE IF NOT EXISTS " + DAO_VERSION_TABLE + " ("
+                    + "table_name TEXT PRIMARY KEY NOT NULL, "
+                    + "version    INTEGER NOT NULL DEFAULT 1"
+                    + ");";
+            connection.createStatement().executeUpdate(sql);
+        } catch (Exception e) {
+            throw new DaoException("Failed to create schema version table.", e);
         }
     }
 
-    private void setStoredVersion(Connection connection, String tableName, int version) throws Exception {
-        String sql = "INSERT OR REPLACE INTO " + SCHEMA_VERSION_TABLE
-                + " (table_name, version) VALUES (?, ?);";
-        try (var ps = connection.prepareStatement(sql)) {
-            ps.setString(1, tableName);
-            ps.setInt(2, version);
-            ps.executeUpdate();
+    private int getStoredVersion(Connection connection, String tableName) throws DaoException {
+        try {
+            String sql = "SELECT version FROM " + DAO_VERSION_TABLE + " WHERE table_name = ?;";
+            try (var ps = connection.prepareStatement(sql)) {
+                ps.setString(1, tableName);
+                try (var rs = ps.executeQuery()) {
+                    return rs.next() ? rs.getInt("version") : 0;
+                }
+            }
+        } catch (Exception e) {
+            throw new DaoException("Failed to read schema version for table: " + tableName, e);
+        }
+    }
+
+    private void setStoredVersion(Connection connection, String tableName, int version) throws DaoException {
+        try {
+            String sql = "INSERT OR REPLACE INTO " + DAO_VERSION_TABLE
+                    + " (table_name, version) VALUES (?, ?);";
+            try (var ps = connection.prepareStatement(sql)) {
+                ps.setString(1, tableName);
+                ps.setInt(2, version);
+                ps.executeUpdate();
+            }
+        } catch (Exception e) {
+            throw new DaoException("Failed to set schema version for table: " + tableName, e);
         }
     }
 
@@ -183,26 +204,17 @@ public class DaoSqlite implements Dao {
         int targetVersion = daoTable.version();
         String tableName  = daoTable.name();
 
-        int currentVersion;
-        try {
-            currentVersion = getStoredVersion(connection, tableName);
-        } catch (Exception e) {
-            throw new DaoMigrationException("Failed to read schema version for table: " + tableName, e);
-        }
+        int currentVersion = getStoredVersion(connection, tableName);
 
         // New table — just record the current version, nothing to migrate
         if (currentVersion == 0) {
-            ILog.d(TAG, "New table '" + tableName + "', recording version " + targetVersion);
-            try {
-                setStoredVersion(connection, tableName, targetVersion);
-            } catch (Exception e) {
-                throw new DaoMigrationException("Failed to record initial version for table: " + tableName, e);
-            }
+            ILog.d(TAG, "new table: ", tableName);
+            setStoredVersion(connection, tableName, targetVersion);
             return;
         }
 
         if (currentVersion == targetVersion) {
-            ILog.d(TAG, "Table '" + tableName + "' is up-to-date at version " + currentVersion);
+            ILog.d(TAG, "up-to-date: ", tableName);
             return;
         }
 
@@ -241,198 +253,94 @@ public class DaoSqlite implements Dao {
         }
 
         // Execute each step in a single transaction
-        ILog.i(TAG, "Migrating table '" + tableName + "' from version " + currentVersion + " to " + targetVersion);
+        ILog.i(TAG, "migrate: ", tableName, currentVersion + " -> " + targetVersion);
         try {
             connection.setAutoCommit(false);
             MigrationContext ctx = sql -> {
                 try {
-                    ILog.d(TAG, "Migration SQL: ", sql);
+                ILog.d(TAG, "migrationSql: ", sql);
                     connection.createStatement().executeUpdate(sql);
                 } catch (Exception e) {
-                    throw new RuntimeException(e);
+                    throw new DaoMigrationException("Migration SQL failed: " + sql, e);
                 }
             };
             for (Migration m : chain) {
-                ILog.d(TAG, "Applying migration " + m.fromVersion + " -> " + m.toVersion + " on '" + tableName + "'");
+                ILog.d(TAG, "applyMigration: ", m.fromVersion + " -> " + m.toVersion, tableName);
                 m.migrate(ctx);
             }
             setStoredVersion(connection, tableName, targetVersion);
             connection.commit();
-            ILog.i(TAG, "Table '" + tableName + "' migrated successfully to version " + targetVersion);
+            ILog.i(TAG, "migrated: ", tableName);
+        } catch (DaoMigrationException e) {
+            try { connection.rollback(); } catch (Exception rb) { ILog.e(TAG, "rollback failed: ", rb.getMessage()); }
+            throw e;
         } catch (Exception e) {
-            try { connection.rollback(); } catch (Exception rb) { rb.printStackTrace(); }
-            throw new DaoMigrationException(
-                "Migration failed for table '" + tableName + "', transaction rolled back.", e
-            );
+            try { connection.rollback(); } catch (Exception rb) { ILog.e(TAG, "rollback failed: ", rb.getMessage()); }
+            throw new DaoMigrationException("Migration failed for table '" + tableName + "', transaction rolled back.", e);
         } finally {
-            try { connection.setAutoCommit(true); } catch (Exception ex) { ex.printStackTrace(); }
+            try { connection.setAutoCommit(true); } catch (Exception ex) { ILog.w(TAG, "autoCommit restore failed: ", ex.getMessage()); }
         }
     }
 
+    // -------------------------------------------------------------------------
+    // Public — write operations
+    // -------------------------------------------------------------------------
+
     @Override
-    public <T> boolean insertOrUpdate(T t) {
-        if (t == null) {
-            throw new IllegalArgumentException("Cannot insert null object.");
-        }
+    public <T> void insertOrUpdate(T t) {
+        if (t == null) throw new IllegalArgumentException("Cannot insert null object.");
         Class<?> clazz = t.getClass();
         String tableName = getTableName(clazz);
-
-        String query = "INSERT OR REPLACE INTO " + tableName + " (";
-        StringBuilder columns = new StringBuilder();
-        StringBuilder placeholders = new StringBuilder();
-
-        Field[] fields = getAllFields(clazz);
-        for (Field field : fields) {
-            DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
-            if (daoColumn != null) {
-                columns.append(daoColumn.name().isEmpty() ? field.getName() : daoColumn.name()).append(", ");
-                placeholders.append("?, ");
-            }
-        }
-
-        // Remove trailing comma and space
-        if (columns.length() > 0) {
-            columns.setLength(columns.length() - 2);
-            placeholders.setLength(placeholders.length() - 2);
-        }
-
-        query += columns + ") VALUES (" + placeholders + ");";
-
+        String query = buildInsertQuery(tableName, getAllFields(clazz));
         try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
-            int index = 1;
-            for (Field field : fields) {
-                DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
-                if (daoColumn != null) {
-                    if (field.getType() == boolean.class || field.getType() == Boolean.class) {
-                        Boolean boolValue = (Boolean) field.get(t);
-                        preparedStatement.setObject(index++, boolValue != null && boolValue ? 1 : 0);
-                        continue;
-                    }
-                    Object value = field.get(t);
-                    preparedStatement.setObject(index++, value);
-                }
-            }
-            ILog.d(TAG, "Executing query: ", preparedStatement.toString());
-            return preparedStatement.executeUpdate() > 0;
+            var ps = connection.prepareStatement(query);
+            bindFields(ps, getAllFields(clazz), t);
+            ILog.d(TAG, "insertOrUpdate: ", ps.toString());
+            ps.executeUpdate();
         } catch (Exception e) {
-            e.printStackTrace();
-            return false;
+            throw new DaoTransactionException("insertOrUpdate failed for: " + clazz.getSimpleName(), e);
         }
     }
 
     @Override
-    public <T> boolean insertOrUpdate(Class<T> clazz, T t) {
-        if (t == null) {
-            throw new IllegalArgumentException("Cannot insert null object.");
-        }
+    public <T> void insertOrUpdate(Class<T> clazz, T t) {
+        if (t == null) throw new IllegalArgumentException("Cannot insert null object.");
         String tableName = getTableName(clazz);
-
-        String query = "INSERT OR REPLACE INTO " + tableName + " (";
-        StringBuilder columns = new StringBuilder();
-        StringBuilder placeholders = new StringBuilder();
-
-        Field[] fields = getAllFields(clazz);
-        for (Field field : fields) {
-            DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
-            if (daoColumn != null) {
-                columns.append(daoColumn.name().isEmpty() ? field.getName() : daoColumn.name()).append(", ");
-                placeholders.append("?, ");
-            }
-        }
-
-        // Remove trailing comma and space
-        if (columns.length() > 0) {
-            columns.setLength(columns.length() - 2);
-            placeholders.setLength(placeholders.length() - 2);
-        }
-
-        query += columns + ") VALUES (" + placeholders + ");";
-
+        String query = buildInsertQuery(tableName, getAllFields(clazz));
         try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
-            int index = 1;
-            for (Field field : fields) {
-                DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
-                if (daoColumn != null) {
-                    Object value = field.get(t);
-                    preparedStatement.setObject(index++, value);
-                }
-            }
-            ILog.d(TAG, "Executing query: ", preparedStatement.toString());
-            return preparedStatement.executeUpdate() > 0;
+            var ps = connection.prepareStatement(query);
+            bindFields(ps, getAllFields(clazz), t);
+            ILog.d(TAG, "insertOrUpdate: ", ps.toString());
+            ps.executeUpdate();
         } catch (Exception e) {
-            e.printStackTrace();
-            return false;
+            throw new DaoTransactionException("insertOrUpdate failed for: " + clazz.getSimpleName(), e);
         }
     }
 
     @Override
-    public <T> boolean insertBatch(T[] t) {
+    public <T> void insertBatch(T[] t) {
         for (T item : t) {
-            if (!insertOrUpdate(item)) return false;
-        }
-        return true;
-    }
-
-    @Override
-    public <T> T[] readAll(Class<T> clazz) {
-        String tableName = getTableName(clazz);
-
-        String query = "SELECT * FROM " + tableName + ";";
-        ILog.d(TAG, "Executing query: " + query);
-        List<T> results = new ArrayList<>();
-        try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
-            var resultSet = preparedStatement.executeQuery();
-            while (resultSet.next()) {
-                T instance = clazz.getDeclaredConstructor().newInstance();
-                Field[] fields = getAllFields(clazz);
-                for (Field field : fields) {
-                    DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
-                    if (daoColumn != null) {
-                        if (field.getType() == boolean.class || field.getType() == Boolean.class) {
-                            int intValue = resultSet.getInt(daoColumn.name().isEmpty() ? field.getName() : daoColumn.name());
-                            field.set(instance, intValue != 0);
-                            continue;
-                        }
-                        field.set(instance, resultSet.getObject(daoColumn.name().isEmpty() ? field.getName() : daoColumn.name()));
-                    }
-                }
-                results.add(instance);
-            }
-
-            T[] array = (T[]) Array.newInstance(clazz, results.size());
-            return results.toArray(array);
-        } catch (Exception e) {
-            e.printStackTrace();
-            throw new RuntimeException("Failed to read all records.");
+            insertOrUpdate(item);
         }
     }
 
     @Override
-    public <T, K> boolean delete(Class<T> clazz, K id) {
-        if (id == null) {
-            throw new IllegalArgumentException("Cannot delete with null id.");
-        }
+    public <T, K> void delete(Class<T> clazz, K id) {
+        if (id == null) throw new IllegalArgumentException("Cannot delete with null id.");
         String tableName = getTableName(clazz);
-
         String query = "DELETE FROM " + tableName + " WHERE id = ?;";
         try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
-            preparedStatement.setObject(1, id);
-            return preparedStatement.executeUpdate() > 0;
+            var ps = connection.prepareStatement(query);
+            ps.setObject(1, id);
+            ps.executeUpdate();
         } catch (Exception e) {
-            e.printStackTrace();
-            return false;
+            throw new DaoTransactionException("delete by id failed for: " + clazz.getSimpleName() + ", id=" + id, e);
         }
     }
 
     @Override
-    public <T> boolean delete(T t) {
+    public <T> void delete(T t) {
         String tableName = getTableName(t.getClass());
-
-        String query = "DELETE FROM " + tableName;
         String whereClause = " WHERE ";
         Field[] fields = getAllFields(t.getClass());
         List<Object> values = new ArrayList<>();
@@ -443,181 +351,194 @@ public class DaoSqlite implements Dao {
                 try {
                     values.add(field.get(t));
                 } catch (IllegalAccessException e) {
-                    e.printStackTrace();
+                    throw new DaoTransactionException("Failed to access primary key field on: " + t.getClass().getSimpleName(), e);
                 }
             }
         }
-        // Remove trailing " AND "
         if (whereClause.endsWith(" AND ")) {
             whereClause = whereClause.substring(0, whereClause.length() - 5);
         }
-        query += whereClause + ";";
+        String query = "DELETE FROM " + tableName + whereClause + ";";
         try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
-            for (int i = 0; i < values.size(); i++) {
-                preparedStatement.setObject(i + 1, values.get(i));
-            }
-            return preparedStatement.executeUpdate() > 0;
+            var ps = connection.prepareStatement(query);
+            for (int i = 0; i < values.size(); i++) ps.setObject(i + 1, values.get(i));
+            ps.executeUpdate();
         } catch (Exception e) {
-            e.printStackTrace();
-            return false;
+            throw new DaoTransactionException("delete failed for: " + t.getClass().getSimpleName(), e);
         }
     }
 
     @Override
-    public <T> boolean deleteByColumn(Class<T> clazz, String column, String value) {
+    public <T> void deleteByColumn(Class<T> clazz, String column, String value) {
         String tableName = getTableName(clazz);
-
         String query = "DELETE FROM " + tableName + " WHERE " + column + " = ?;";
         try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
-            preparedStatement.setObject(1, value);
-            return preparedStatement.executeUpdate() > 0;
+            var ps = connection.prepareStatement(query);
+            ps.setObject(1, value);
+            ps.executeUpdate();
         } catch (Exception e) {
-            e.printStackTrace();
-            return false;
+            throw new DaoTransactionException("deleteByColumn failed for: " + clazz.getSimpleName() + ", column=" + column, e);
         }
     }
 
     @Override
-    public <T> boolean deleteAll(Class<T> clazz) {
+    public <T> void deleteAll(Class<T> clazz) {
         String tableName = getTableName(clazz);
-
         String query = "DELETE FROM " + tableName + ";";
         try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
-            preparedStatement.executeUpdate();
-            return true;
+            connection.prepareStatement(query).executeUpdate();
         } catch (Exception e) {
-            e.printStackTrace();
-            return false;
+            throw new DaoTransactionException("deleteAll failed for: " + clazz.getSimpleName(), e);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Public — read operations
+    // -------------------------------------------------------------------------
+
+    @Override
+    public <T> T[] readAll(Class<T> clazz) {
+        String tableName = getTableName(clazz);
+        String query = "SELECT * FROM " + tableName + ";";
+        ILog.d(TAG, "readAll: ", query);
+        List<T> results = new ArrayList<>();
+        try (Connection connection = dataSource.getConnection()) {
+            var resultSet = connection.prepareStatement(query).executeQuery();
+            while (resultSet.next()) results.add(fromResultSet(clazz, resultSet));
+            T[] array = (T[]) Array.newInstance(clazz, results.size());
+            return results.toArray(array);
+        } catch (Exception e) {
+            throw new DaoQueryException("readAll failed for: " + clazz.getSimpleName(), e);
         }
     }
 
     @Override
     public <T> T[] query(Class<T> clazz, String column, String value) {
-        if (column == null || value == null) {
-            throw new IllegalArgumentException("Cannot read with null column or value.");
-        }
-
+        if (column == null || value == null) throw new IllegalArgumentException("Cannot query with null column or value.");
         String tableName = getTableName(clazz);
-
         String query = "SELECT * FROM " + tableName + " WHERE " + column + " = ?;";
         List<T> results = new ArrayList<>();
         try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
-            preparedStatement.setObject(1, value);
-            var resultSet = preparedStatement.executeQuery();
-            while (resultSet.next()) {
-                T instance = fromResultSet(clazz, resultSet);
-                results.add(instance);
-            }
-
+            var ps = connection.prepareStatement(query);
+            ps.setObject(1, value);
+            var resultSet = ps.executeQuery();
+            while (resultSet.next()) results.add(fromResultSet(clazz, resultSet));
             T[] array = (T[]) Array.newInstance(clazz, results.size());
             return results.toArray(array);
         } catch (Exception e) {
-            e.printStackTrace();
-            return (T[]) Array.newInstance(clazz, 0);
+            throw new DaoQueryException("query failed for: " + clazz.getSimpleName() + ", column=" + column, e);
         }
     }
 
     @Override
     public <T> T[] query(Class<T> clazz, String[] column, String[] value) {
-        if (column == null || value == null) {
-            throw new IllegalArgumentException("Cannot read with null column or value.");
-        }
-
+        if (column == null || value == null) throw new IllegalArgumentException("Cannot query with null column or value.");
         String tableName = getTableName(clazz);
-
-        String query = "SELECT * FROM " + tableName + " WHERE ";
-        StringBuilder whereClause = new StringBuilder();
+        StringBuilder where = new StringBuilder();
         for (int i = 0; i < column.length; i++) {
-            whereClause.append(column[i]).append(" = ?");
-            if (i < column.length - 1) {
-                whereClause.append(" AND ");
-            }
+            where.append(column[i]).append(" = ?");
+            if (i < column.length - 1) where.append(" AND ");
         }
-        query += whereClause + ";";
-
+        String query = "SELECT * FROM " + tableName + " WHERE " + where + ";";
         List<T> results = new ArrayList<>();
         try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
-            for (int i = 0; i < value.length; i++) {
-                preparedStatement.setObject(i + 1, value[i]);
-            }
-            var resultSet = preparedStatement.executeQuery();
-            while (resultSet.next()) {
-                T instance = fromResultSet(clazz, resultSet);
-                results.add(instance);
-            }
-
+            var ps = connection.prepareStatement(query);
+            for (int i = 0; i < value.length; i++) ps.setObject(i + 1, value[i]);
+            var resultSet = ps.executeQuery();
+            while (resultSet.next()) results.add(fromResultSet(clazz, resultSet));
             T[] array = (T[]) Array.newInstance(clazz, results.size());
             return results.toArray(array);
         } catch (Exception e) {
-            e.printStackTrace();
-            return (T[]) Array.newInstance(clazz, 0);
+            throw new DaoQueryException("query failed for: " + clazz.getSimpleName(), e);
         }
     }
 
     @Override
     public <T> T[] query(Class<T> clazz, String query) {
+        List<T> results = new ArrayList<>();
         try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
-            var resultSet = preparedStatement.executeQuery();
-
-            List<T> results = new ArrayList<>();
-            while (resultSet.next()) {
-                T instance = fromResultSet(clazz, resultSet);
-                results.add(instance);
-            }
+            var resultSet = connection.prepareStatement(query).executeQuery();
+            while (resultSet.next()) results.add(fromResultSet(clazz, resultSet));
             T[] array = (T[]) Array.newInstance(clazz, results.size());
             return results.toArray(array);
         } catch (Exception e) {
-            e.printStackTrace();
+            throw new DaoQueryException("query(raw) failed for: " + clazz.getSimpleName(), e);
         }
-        return (T[]) Array.newInstance(clazz, 0);
     }
 
     @Override
     public Map[] queryRaw(String query) {
         try (Connection connection = dataSource.getConnection()) {
-            var preparedStatement = connection.prepareStatement(query);
-            var resultSet = preparedStatement.executeQuery();
-
+            var resultSet = connection.prepareStatement(query).executeQuery();
             List<Map<String, Object>> results = new ArrayList<>();
             var metaData = resultSet.getMetaData();
             int columnCount = metaData.getColumnCount();
             while (resultSet.next()) {
                 Map<String, Object> row = new HashMap<>();
                 for (int i = 1; i <= columnCount; i++) {
-                    String columnName = metaData.getColumnName(i);
-                    Object value = resultSet.getObject(i);
-                    row.put(columnName, value);
+                    row.put(metaData.getColumnName(i), resultSet.getObject(i));
                 }
                 results.add(row);
             }
             return results.toArray(new Map[0]);
         } catch (Exception e) {
-            e.printStackTrace();
+            throw new DaoQueryException("queryRaw failed: " + query, e);
         }
-        return new Map[0];
     }
 
-    private <T> T fromResultSet(Class<T> clazz, ResultSet resultSet) throws Exception {
-        T instance = clazz.getDeclaredConstructor().newInstance();
-        Field[] fields = getAllFields(clazz);
+    // -------------------------------------------------------------------------
+    // Private — helpers
+    // -------------------------------------------------------------------------
+
+    private String buildInsertQuery(String tableName, Field[] fields) {
+        StringBuilder columns = new StringBuilder();
+        StringBuilder placeholders = new StringBuilder();
+        for (Field field : fields) {
+            DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
+            if (daoColumn != null) {
+                columns.append(daoColumn.name().isEmpty() ? field.getName() : daoColumn.name()).append(", ");
+                placeholders.append("?, ");
+            }
+        }
+        if (columns.length() > 0) {
+            columns.setLength(columns.length() - 2);
+            placeholders.setLength(placeholders.length() - 2);
+        }
+        return "INSERT OR REPLACE INTO " + tableName + " (" + columns + ") VALUES (" + placeholders + ");";
+    }
+
+    private <T> void bindFields(java.sql.PreparedStatement ps, Field[] fields, T t) throws Exception {
+        int index = 1;
         for (Field field : fields) {
             DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
             if (daoColumn != null) {
                 if (field.getType() == boolean.class || field.getType() == Boolean.class) {
-                    int intValue = resultSet.getInt(daoColumn.name().isEmpty() ? field.getName() : daoColumn.name());
-                    field.set(instance, intValue != 0);
-                    continue;
+                    Boolean boolValue = (Boolean) field.get(t);
+                    ps.setObject(index++, boolValue != null && boolValue ? 1 : 0);
+                } else {
+                    ps.setObject(index++, field.get(t));
                 }
-                field.set(instance, resultSet.getObject(daoColumn.name().isEmpty() ? field.getName() : daoColumn.name()));
             }
         }
-        return instance;
+    }
+
+    private <T> T fromResultSet(Class<T> clazz, ResultSet resultSet) throws DaoQueryException {
+        try {
+            T instance = clazz.getDeclaredConstructor().newInstance();
+            for (Field field : getAllFields(clazz)) {
+                DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
+                if (daoColumn != null) {
+                    String colName = daoColumn.name().isEmpty() ? field.getName() : daoColumn.name();
+                    if (field.getType() == boolean.class || field.getType() == Boolean.class) {
+                        field.set(instance, resultSet.getInt(colName) != 0);
+                    } else {
+                        field.set(instance, resultSet.getObject(colName));
+                    }
+                }
+            }
+            return instance;
+        } catch (Exception e) {
+            throw new DaoQueryException("Failed to map ResultSet to: " + clazz.getSimpleName(), e);
+        }
     }
 }
-
