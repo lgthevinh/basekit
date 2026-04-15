@@ -4,9 +4,7 @@ import org.thingai.base.cache.AbstractCache;
 import org.thingai.base.cache.EvictionCause;
 import org.thingai.base.cache.EvictionListener;
 
-import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 
 public class LFUCache<K, V> extends AbstractCache<K, V> {
@@ -20,7 +18,6 @@ public class LFUCache<K, V> extends AbstractCache<K, V> {
         LfuNode<K, V> next;
     }
 
-    // Doubly-linked list for one frequency bucket
     private static class FreqList<K, V> {
         final LfuNode<K, V> head;
         final LfuNode<K, V> tail;
@@ -159,18 +156,17 @@ public class LFUCache<K, V> extends AbstractCache<K, V> {
     }
 
     @Override
-    protected List<K> doKeys() {
-        // Return keys ordered by frequency (lowest first), LRU within each bucket
-        List<K> result = new ArrayList<>(map.size());
-        // Walk from minFrequency upward
-        for (int freq = minFrequency; result.size() < map.size(); freq++) {
+    protected Object[] doKeys() {
+        Object[] result = new Object[map.size()];
+        int idx = 0;
+        for (int freq = minFrequency; idx < result.length; freq++) {
             FreqList<K, V> list = freqMap.get(freq);
             if (list == null || list.isEmpty()) {
                 continue;
             }
             LfuNode<K, V> current = list.head.next;
             while (current != list.tail) {
-                result.add(current.key);
+                result[idx++] = current.key;
                 current = current.next;
             }
         }
@@ -178,16 +174,17 @@ public class LFUCache<K, V> extends AbstractCache<K, V> {
     }
 
     @Override
-    protected List<V> doValues() {
-        List<V> result = new ArrayList<>(map.size());
-        for (int freq = minFrequency; result.size() < map.size(); freq++) {
+    protected Object[] doValues() {
+        Object[] result = new Object[map.size()];
+        int idx = 0;
+        for (int freq = minFrequency; idx < result.length; freq++) {
             FreqList<K, V> list = freqMap.get(freq);
             if (list == null || list.isEmpty()) {
                 continue;
             }
             LfuNode<K, V> current = list.head.next;
             while (current != list.tail) {
-                result.add(current.value);
+                result[idx++] = current.value;
                 current = current.next;
             }
         }
@@ -214,7 +211,6 @@ public class LFUCache<K, V> extends AbstractCache<K, V> {
         if (minList == null) {
             return;
         }
-        // Remove tail of min-frequency list (LRU among least-frequent)
         LfuNode<K, V> victim = minList.removeTail();
         if (victim == null) {
             return;

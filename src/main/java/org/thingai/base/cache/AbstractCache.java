@@ -1,7 +1,5 @@
 package org.thingai.base.cache;
 
-import java.util.List;
-
 public abstract class AbstractCache<K, V> implements Cache<K, V> {
 
     protected final int maxCacheSize;
@@ -99,12 +97,12 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
     }
 
     @Override
-    public synchronized List<K> keys() {
+    public synchronized Object[] keys() {
         return doKeys();
     }
 
     @Override
-    public synchronized List<V> values() {
+    public synchronized Object[] values() {
         return doValues();
     }
 
@@ -134,7 +132,7 @@ public abstract class AbstractCache<K, V> implements Cache<K, V> {
 
     protected abstract int doSize();
 
-    protected abstract List<K> doKeys();
+    protected abstract Object[] doKeys();
 
-    protected abstract List<V> doValues();
+    protected abstract Object[] doValues();
 }

@@ -1,7 +1,5 @@
 package org.thingai.base.cache;
 
-import java.util.List;
-
 public interface Cache<K, V> {
 
     V get(K key);
@@ -28,7 +26,7 @@ public interface Cache<K, V> {
 
     int getMaxSize();
 
-    List<K> keys();
+    Object[] keys();
 
-    List<V> values();
+    Object[] values();
 }

@@ -4,9 +4,7 @@ import org.thingai.base.cache.AbstractCache;
 import org.thingai.base.cache.EvictionCause;
 import org.thingai.base.cache.EvictionListener;
 
-import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 
 public class LRUCache<K, V> extends AbstractCache<K, V> {
@@ -117,22 +115,24 @@ public class LRUCache<K, V> extends AbstractCache<K, V> {
     }
 
     @Override
-    protected List<K> doKeys() {
-        List<K> result = new ArrayList<>(map.size());
+    protected Object[] doKeys() {
+        Object[] result = new Object[map.size()];
+        int idx = 0;
         LruNode<K, V> current = head.next;
         while (current != tail) {
-            result.add(current.key);
+            result[idx++] = current.key;
             current = current.next;
         }
         return result;
     }
 
     @Override
-    protected List<V> doValues() {
-        List<V> result = new ArrayList<>(map.size());
+    protected Object[] doValues() {
+        Object[] result = new Object[map.size()];
+        int idx = 0;
         LruNode<K, V> current = head.next;
         while (current != tail) {
-            result.add(current.value);
+            result[idx++] = current.value;
             current = current.next;
         }
         return result;
