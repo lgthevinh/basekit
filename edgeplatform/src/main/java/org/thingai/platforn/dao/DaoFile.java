@@ -1,4 +1,4 @@
-package org.thingai.platform.dao;
+package org.thingai.platforn.dao;
 
 import java.io.*;
 import java.nio.file.Files;

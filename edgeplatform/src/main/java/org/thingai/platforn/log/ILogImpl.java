@@ -1,4 +1,4 @@
-package org.thingai.platform.log;
+package org.thingai.platforn.log;
 
 import org.thingai.base.log.ILog;
 

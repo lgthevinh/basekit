@@ -1,4 +1,4 @@
-package org.thingai.platform.dao;
+package org.thingai.platforn.dao;
 
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
