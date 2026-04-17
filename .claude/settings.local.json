@@ -3,7 +3,11 @@
     "allow": [
       "Bash(./gradlew compileJava)",
       "Bash(./gradlew build *)",
-      "Bash(./gradlew clean *)"
+      "Bash(./gradlew clean *)",
+      "Bash(xargs head *)",
+      "Bash(xargs wc *)",
+      "Bash(cat)",
+      "Read(//tmp/**)"
     ]
   }
 }

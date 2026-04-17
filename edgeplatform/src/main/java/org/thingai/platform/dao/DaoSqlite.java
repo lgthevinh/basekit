@@ -1,4 +1,4 @@
-package org.thingai.platforn.dao;
+package org.thingai.platform.dao;
 
 import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
@@ -25,11 +25,30 @@ public class DaoSqlite implements Dao {
     private static final String DAO_VERSION_TABLE = "_dao_versions";
     private static final ConcurrentHashMap<Class<?>, String>  TABLE_NAME_CACHE = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<Class<?>, Field[]> FIELDS_CACHE     = new ConcurrentHashMap<>();
-    private final HikariDataSource dataSource;
+    protected final HikariDataSource dataSource;
     private final String dbPath;
+    private final String extensionPath;
 
     public DaoSqlite(String dbPath) {
+        this(dbPath, null);
+    }
+
+    /**
+     * Create a DAO that auto-loads a SQLite loadable extension on every pooled connection.
+     *
+     * <p>{@code extensionPath} is a base path WITHOUT the platform suffix — SQLite appends
+     * {@code .so} / {@code .dll} / {@code .dylib} for you. Example:
+     * <pre>
+     *   new DaoSqlite(dbPath, "./sqlite-extensions/vector-linux-x86_64/vector")
+     * </pre>
+     * loads {@code ./sqlite-extensions/vector-linux-x86_64/vector.so} on Linux.
+     *
+     * <p>Pass {@code null} to skip extension loading (same behavior as the single-arg constructor).
+     */
+    public DaoSqlite(String dbPath, String extensionPath) {
         this.dbPath = dbPath;
+        this.extensionPath = extensionPath == null ? null : extensionPath.replace("\\", "/");
+
         HikariConfig config = new HikariConfig();
         config.setJdbcUrl("jdbc:sqlite:" + dbPath);
         config.setDriverClassName("org.sqlite.JDBC");
@@ -37,6 +56,15 @@ public class DaoSqlite implements Dao {
         config.setConnectionTimeout(30000);
         config.setIdleTimeout(600000);
         config.setMaxLifetime(1800000);
+
+        if (this.extensionPath != null) {
+            // Let each pooled connection load the extension on creation.
+            // SQLite resolves the platform-specific suffix (.so/.dll/.dylib) itself.
+            config.addDataSourceProperty("enable_load_extension", "true");
+            config.setConnectionInitSql("SELECT load_extension('" + this.extensionPath + "');");
+            ILog.d(TAG, "extension: ", this.extensionPath);
+        }
+
         this.dataSource = new HikariDataSource(config);
         enableWalMode();
     }

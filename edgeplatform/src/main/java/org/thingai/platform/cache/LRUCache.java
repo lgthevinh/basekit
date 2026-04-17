@@ -1,4 +1,4 @@
-package org.thingai.platforn.cache;
+package org.thingai.platform.cache;
 
 import org.thingai.base.cache.AbstractCache;
 import org.thingai.base.cache.EvictionCause;
