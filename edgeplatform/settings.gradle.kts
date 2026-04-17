@@ -1,1 +1,1 @@
-rootProject.name = "desktopplatform"
+rootProject.name = "edgeplatform"
