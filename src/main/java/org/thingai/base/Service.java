@@ -5,33 +5,35 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 
 public abstract class Service {
-    public String name;
-    public String version;
-    public String appDirName;
-    public String configFile;
-    public String logFile;
 
-    protected String appDir;
+    private final String name;
+    private String version = "1.0.0";
+    private String appDirName;
+    private String configFile = "config.properties";
+    private String logFile = "application.log";
+    private String appDir;
+    private boolean initialized = false;
 
-    private Thread serviceThread;
-
-    protected Service() {
-
+    protected Service(String name) {
+        if (name == null || name.trim().isEmpty()) {
+            throw new IllegalArgumentException("Service name must not be null or empty");
+        }
+        this.name = name;
+        this.appDirName = name;
     }
 
     public void init() {
-        // Default values for the application properties
-        version = version != null ? version : "1.0.0";
-        appDirName = appDirName != null ? appDirName : name;
-        configFile = configFile != null ? configFile : "config.properties";
-        logFile = logFile != null ? logFile : "application.log";
+        if (initialized) {
+            return;
+        }
+        initialized = true;
 
         String home = System.getProperty("user.home");
         appDir = Paths.get(home, ".thingai", appDirName).toString();
 
         Path appDirPath = Paths.get(appDir);
-        Path configFilePath = Paths.get(appDir, "config.properties");
-        Path logFilePath = Paths.get(appDir, "application.log");
+        Path configFilePath = Paths.get(appDir, configFile);
+        Path logFilePath = Paths.get(appDir, logFile);
         try {
             if (!Files.exists(appDirPath)) {
                 Files.createDirectories(appDirPath);
@@ -42,12 +44,11 @@ public abstract class Service {
             if (!Files.exists(logFilePath)) {
                 Files.createFile(logFilePath);
             }
-
         } catch (Exception e) {
-            System.err.println("Error creating application directories or files: " + e.getMessage());
+            throw new RuntimeException(
+                    "Failed to create application directories or files: " + e.getMessage(), e);
         }
 
-        // Ensure shutdown() is called on SIGTERM, Ctrl+C, or System.exit()
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             System.out.println("[Service] Shutdown hook triggered for: " + name);
             shutdown();
@@ -57,15 +58,70 @@ public abstract class Service {
     }
 
     public void shutdown() {
-        if (serviceThread != null && serviceThread.isAlive()) {
-            serviceThread.interrupt();
-            try {
-                serviceThread.join();
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }
+        onServiceShutdown();
     }
 
     protected abstract void onServiceInit();
+
+    protected void onServiceShutdown() {
+        // Override to perform cleanup (close DB connections, flush logs, etc.)
+    }
+
+    // ── Getters ──────────────────────────────────────────────────────────
+
+    public String getName() {
+        return name;
+    }
+
+    public String getVersion() {
+        return version;
+    }
+
+    public String getAppDirName() {
+        return appDirName;
+    }
+
+    public String getConfigFile() {
+        return configFile;
+    }
+
+    public String getLogFile() {
+        return logFile;
+    }
+
+    public String getAppDir() {
+        return appDir;
+    }
+
+    public boolean isInitialized() {
+        return initialized;
+    }
+
+    // ── Setters (must be called before init()) ───────────────────────────
+
+    public void setVersion(String version) {
+        checkNotInitialized();
+        this.version = version;
+    }
+
+    public void setAppDirName(String appDirName) {
+        checkNotInitialized();
+        this.appDirName = appDirName;
+    }
+
+    public void setConfigFile(String configFile) {
+        checkNotInitialized();
+        this.configFile = configFile;
+    }
+
+    public void setLogFile(String logFile) {
+        checkNotInitialized();
+        this.logFile = logFile;
+    }
+
+    private void checkNotInitialized() {
+        if (initialized) {
+            throw new IllegalStateException("Cannot modify Service after init() has been called");
+        }
+    }
 }
