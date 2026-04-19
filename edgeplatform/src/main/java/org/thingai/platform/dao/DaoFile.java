@@ -32,6 +32,19 @@ public class DaoFile {
         }
     }
 
+    public String readFile(String filePath, int offset, int limit) throws IOException {
+        File file = new File(rootPath, filePath);
+        if (!file.exists()) {
+            return null;
+        }
+        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+            raf.seek(offset);
+            byte[] buffer = new byte[limit];
+            int bytesRead = raf.read(buffer);
+            return bytesRead > 0 ? new String(buffer, 0, bytesRead) : "";
+        }
+    }
+
     public boolean writeFile(String filePath, String content, String fileExtension) throws IOException {
         File file = new File(rootPath, filePath);
 
