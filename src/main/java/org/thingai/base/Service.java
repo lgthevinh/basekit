@@ -1,8 +1,11 @@
 package org.thingai.base;
 
+import org.thingai.base.config.Preferences;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.function.Function;
 
 public abstract class Service {
 
@@ -13,6 +16,9 @@ public abstract class Service {
     private String logFile = "application.log";
     private String appDir;
     private boolean initialized = false;
+
+    private Function<Path, Preferences> preferencesFactory;
+    private Preferences preferences;
 
     protected Service(String name) {
         if (name == null || name.trim().isEmpty()) {
@@ -117,6 +123,43 @@ public abstract class Service {
     public void setLogFile(String logFile) {
         checkNotInitialized();
         this.logFile = logFile;
+    }
+
+    /**
+     * Wire a {@link Preferences} implementation. Must be called before {@link #init()}.
+     *
+     * <p>The factory receives the absolute path to the preferences file
+     * ({@code <appDir>/<configFile>}) and returns a fresh {@code Preferences} instance.
+     *
+     * <p>Typical wiring (with edgeplatform on the classpath):
+     * <pre>{@code
+     * app.setPreferencesFactory(PropertiesPreferences::new);
+     * app.init();
+     * }</pre>
+     */
+    public void setPreferencesFactory(Function<Path, Preferences> factory) {
+        checkNotInitialized();
+        this.preferencesFactory = factory;
+    }
+
+    /**
+     * Lazily create and return the {@link Preferences} instance for this service.
+     *
+     * @throws IllegalStateException if {@link #init()} has not been called yet, or if no
+     *         {@link #setPreferencesFactory(Function) preferences factory} was wired.
+     */
+    public Preferences getPreferences() {
+        if (!initialized) {
+            throw new IllegalStateException("getPreferences() called before init()");
+        }
+        if (preferences == null) {
+            if (preferencesFactory == null) {
+                throw new IllegalStateException(
+                        "No PreferencesFactory wired. Call setPreferencesFactory(...) before init().");
+            }
+            preferences = preferencesFactory.apply(Paths.get(appDir, configFile));
+        }
+        return preferences;
     }
 
     private void checkNotInitialized() {
