@@ -157,7 +157,7 @@ public class ILogImpl extends ILog {
 
     @Override
     public void debug(String tag, String... messages) {
-        if (ENABLE_LOGGING && logLevel <= DEBUG) {
+        if (ENABLE_LOGGING && LOG_LEVEL <= DEBUG) {
             String message = String.join(" ", messages);
             System.out.println("DEBUG: " + tag + ": " + message);
             writeLogEntry("DEBUG", tag, message);
@@ -166,7 +166,7 @@ public class ILogImpl extends ILog {
 
     @Override
     public void info(String tag, String... messages) {
-        if (ENABLE_LOGGING && logLevel <= INFO) {
+        if (ENABLE_LOGGING && LOG_LEVEL <= INFO) {
             String message = String.join(" ", messages);
             System.out.println("INFO: " + tag + ": " + message);
             writeLogEntry("INFO", tag, message);
@@ -175,7 +175,7 @@ public class ILogImpl extends ILog {
 
     @Override
     public void warn(String tag, String... messages) {
-        if (ENABLE_LOGGING && logLevel <= WARN) {
+        if (ENABLE_LOGGING && LOG_LEVEL <= WARN) {
             String message = String.join(" ", messages);
             System.out.println("WARN: " + tag + ": " + message);
             writeLogEntry("WARN", tag, message);
@@ -184,7 +184,7 @@ public class ILogImpl extends ILog {
 
     @Override
     public void error(String tag, String... messages) {
-        if (ENABLE_LOGGING && logLevel <= ERROR) {
+        if (ENABLE_LOGGING && LOG_LEVEL <= ERROR) {
             String message = String.join(" ", messages);
             System.err.println("ERROR: " + tag + ": " + message);
             writeLogEntry("ERROR", tag, message);
@@ -193,7 +193,7 @@ public class ILogImpl extends ILog {
 
     @Override
     protected void error(String tag, String message, Throwable t) {
-        if (ENABLE_LOGGING && logLevel <= ERROR) {
+        if (ENABLE_LOGGING && LOG_LEVEL <= ERROR) {
             String trace = stackTrace(t);
             System.err.println("ERROR: " + tag + ": " + message);
             if (t != null) t.printStackTrace(System.err);
