@@ -535,7 +535,7 @@ public class DaoSqlite implements Dao {
         return "INSERT OR REPLACE INTO " + tableName + " (" + columns + ") VALUES (" + placeholders + ");";
     }
 
-    private <T> void bindFields(java.sql.PreparedStatement ps, Field[] fields, T t) throws Exception {
+    protected <T> void bindFields(java.sql.PreparedStatement ps, Field[] fields, T t) throws Exception {
         int index = 1;
         for (Field field : fields) {
             DaoColumn daoColumn = field.getAnnotation(DaoColumn.class);
@@ -550,7 +550,7 @@ public class DaoSqlite implements Dao {
         }
     }
 
-    private <T> T fromResultSet(Class<T> clazz, ResultSet resultSet) throws DaoQueryException {
+    protected <T> T fromResultSet(Class<T> clazz, ResultSet resultSet) throws DaoQueryException {
         try {
             T instance = clazz.getDeclaredConstructor().newInstance();
             for (Field field : getAllFields(clazz)) {

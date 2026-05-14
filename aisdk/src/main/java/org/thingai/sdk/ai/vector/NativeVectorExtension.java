@@ -150,13 +150,7 @@ public final class NativeVectorExtension {
     }
 
     private static byte[] readAll(InputStream in) throws IOException {
-        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
-        byte[] tmp = new byte[8192];
-        int n;
-        while ((n = in.read(tmp)) != -1) {
-            buf.write(tmp, 0, n);
-        }
-        return buf.toByteArray();
+        return in.readAllBytes();
     }
 
     private static String sha256Hex(byte[] bytes) {
