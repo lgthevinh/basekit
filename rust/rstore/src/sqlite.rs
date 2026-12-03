@@ -30,13 +30,13 @@ impl Sqlite {
         Ok(Self { conn })
     }
 
-    /// Creates `T`'s table if missing, or migrates it to `T::get_table_version()`.
+    /// Creates `T`'s table if missing, or migrates it to `T::table_version()`.
     pub fn init_table<T: StoreTable>(&self) -> Result<()> {
-        let table = T::get_table_name();
-        let target = T::get_table_version();
+        let table = T::table_name();
+        let target = T::table_version();
 
         self.conn.execute_batch(SCHEMA_VERSION_TABLE)?;
-        self.conn.execute_batch(T::get_create_sql())?;
+        self.conn.execute_batch(T::create_sql())?;
 
         let stored: Option<String> = self
             .conn
@@ -52,7 +52,7 @@ impl Sqlite {
             // Version is recorded only after the migration succeeds, so a failed one retries next start.
             Some(v) => {
                 tracing::info!("migrating table={table} version {v} -> {target}");
-                self.conn.execute_batch(T::get_migration_sql())?;
+                self.conn.execute_batch(T::migration_sql())?;
                 self.record_version(table, target)?;
             }
             // Fresh table, already at the current schema.
@@ -70,7 +70,7 @@ impl Sqlite {
         Ok(())
     }
 
-    pub fn get_conn(&self) -> &Connection {
+    pub fn conn(&self) -> &Connection {
         &self.conn
     }
 }

@@ -32,23 +32,23 @@ impl Store {
     }
 
     pub fn read_all<T: StoreTable>(&self) -> Result<Vec<T>> {
-        let mut stmt = self.db.get_conn().prepare(T::get_select_all_sql())?;
-        let rows = stmt.query_map([], T::parse_row)?;
+        let mut stmt = self.db.conn().prepare(T::select_all_sql())?;
+        let rows = stmt.query_map([], T::from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// Rows matching all `filters`; an empty slice is rejected.
     pub fn read<T: StoreTable>(&self, filters: &[Filter]) -> Result<Vec<T>> {
-        let sql = T::get_select_filtered_sql(&build_where_clause(filters)?);
-        let mut stmt = self.db.get_conn().prepare(&sql)?;
-        let rows = stmt.query_map(collect_filter_params(filters).as_slice(), T::parse_row)?;
+        let sql = T::select_filtered_sql(&build_where_clause(filters)?);
+        let mut stmt = self.db.conn().prepare(&sql)?;
+        let rows = stmt.query_map(collect_filter_params(filters).as_slice(), T::from_row)?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     pub fn upsert<T: StoreTable>(&self, item: &T) -> Result<()> {
-        self.db.get_conn().execute(
-            T::get_upsert_sql(),
-            rusqlite::params_from_iter(item.get_upsert_params()),
+        self.db.conn().execute(
+            T::upsert_sql(),
+            rusqlite::params_from_iter(item.upsert_params()),
         )?;
         Ok(())
     }
@@ -56,7 +56,7 @@ impl Store {
     /// Runs `f` in a transaction: commits on `Ok`, rolls back on `Err` or panic.
     pub fn run_transaction(&self, f: impl FnOnce(&Self) -> Result<()>) -> Result<()> {
         // Unchecked because `f` writes through the same `&self` connection.
-        let tx = self.db.get_conn().unchecked_transaction()?;
+        let tx = self.db.conn().unchecked_transaction()?;
         f(self)?;
         tx.commit()?;
         Ok(())
@@ -65,16 +65,16 @@ impl Store {
     /// Deletes every row of `T`'s table.
     pub fn clear<T: StoreTable>(&self) -> Result<()> {
         self.db
-            .get_conn()
-            .execute(&format!("DELETE FROM {}", T::get_table_name()), [])?;
+            .conn()
+            .execute(&format!("DELETE FROM {}", T::table_name()), [])?;
         Ok(())
     }
 
     /// Deletes rows matching all `filters`; an empty slice is rejected.
     pub fn delete<T: StoreTable>(&self, filters: &[Filter]) -> Result<()> {
-        let sql = T::get_delete_sql(&build_where_clause(filters)?);
+        let sql = T::delete_sql(&build_where_clause(filters)?);
         self.db
-            .get_conn()
+            .conn()
             .execute(&sql, collect_filter_params(filters).as_slice())?;
         Ok(())
     }
@@ -113,35 +113,35 @@ mod tests {
     }
 
     impl StoreTable for Note {
-        fn get_table_name() -> &'static str {
+        fn table_name() -> &'static str {
             "notes"
         }
-        fn get_create_sql() -> &'static str {
+        fn create_sql() -> &'static str {
             "CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, text TEXT NOT NULL);"
         }
-        fn get_table_version() -> &'static str {
+        fn table_version() -> &'static str {
             "1"
         }
-        fn get_migration_sql() -> &'static str {
+        fn migration_sql() -> &'static str {
             ""
         }
-        fn get_select_all_sql() -> &'static str {
+        fn select_all_sql() -> &'static str {
             "SELECT id, text FROM notes"
         }
-        fn get_select_filtered_sql(where_clause: &str) -> String {
+        fn select_filtered_sql(where_clause: &str) -> String {
             format!("SELECT id, text FROM notes {where_clause}")
         }
-        fn get_upsert_sql() -> &'static str {
+        fn upsert_sql() -> &'static str {
             "INSERT INTO notes (id, text) VALUES (?1, ?2) \
              ON CONFLICT(id) DO UPDATE SET text = excluded.text"
         }
-        fn parse_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
             Ok(Self {
                 id: row.get(0)?,
                 text: row.get(1)?,
             })
         }
-        fn get_upsert_params(&self) -> Vec<Value> {
+        fn upsert_params(&self) -> Vec<Value> {
             vec![Value::Text(self.id.clone()), Value::Text(self.text.clone())]
         }
     }
