@@ -1,0 +1,11 @@
+[package]
+name = "rstore"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Generic SQLite persistence: implement StoreTable, get read / upsert / delete through Store"
+
+[dependencies]
+rusqlite = { version = "0.39", features = ["bundled"] }
+thiserror = "2"
+tracing = "0.1"
